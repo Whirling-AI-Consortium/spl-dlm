@@ -67,22 +67,22 @@ Masked diffusion LMs~\cite{nie2025llada,ye2025dream} and block diffusion LMs~\ci
 \end{figure*}
 
 \subsection{Dual-Stream Block Diffusion and Gate Objective}
-A sequence $\mathbf{x}$ is split into blocks of length $B{=}32$. Dual-stream block diffusion concatenates the clean prefix stream $\mathbf{x}_{<b}$ (token-causal) with a noisy block $\tilde{\mathbf{x}}_b$ whose tokens are masked with probability $p_m$~\cite{arriola2025block,alodlm2026}. In the dual-stream attention mask, clean prefix positions attend causally within $\mathbf{x}_{<b}$ (never seeing $\tilde{\mathbf{x}}_b$), while noisy block positions attend causally to clean blocks $<b$ and bidirectionally within $\tilde{\mathbf{x}}_b$.
+A sequence $\mathbf{x}$ is split into blocks of length $B{=}32$. Dual-stream block diffusion concatenates the clean prefix stream $\mathbf{x}_{<b}$ (token-causal) with a noisy block $\tilde{\mathbf{x}}_b$ whose tokens are masked independently with per-block probability $p_{m,b} \sim \mathcal{U}(0,1)$ (clamped at $10^{-8}$)~\cite{arriola2025block,alodlm2026}. In the dual-stream attention mask, clean prefix positions attend causally within $\mathbf{x}_{<b}$ (never seeing $\tilde{\mathbf{x}}_b$), while noisy block positions attend causally to clean blocks $<b$ and bidirectionally within $\tilde{\mathbf{x}}_b$.
 
-For each masked token $i$ and recurrent pass $d \in \{1,\dots,D\}$, a readout head produces token cross-entropy $\ell_{i,d} = -\log P_{\theta,d}(x_i \mid \mathbf{x}_{<b}, \tilde{\mathbf{x}}_b)$ and an exit gate outputs hazard $h_{i,d} = \sigma(g_\phi(\mathrm{sg}(\mathbf{r}_{i,d})))$, where $\mathrm{sg}(\cdot)$ stops gradient into the backbone readout $\mathbf{r}_{i,d}$. With forced exit $h_{i,D}{=}1$, the stick-breaking exit distribution is $\pi_{i,d} = h_{i,d}\prod_{j<d}(1 - h_{i,j})$. During training, each masked token samples an exit depth $z_i \sim \pi_i$; the backbone minimizes inverse-mask-probability-weighted denoising loss over passes $1\dots z_i$ using detached truncated weights, while the gate minimizes a score-function (REINFORCE) objective using outcome credit:
+For each masked token $i$ and recurrent pass $d \in \{1,\dots,D\}$, a readout head produces token cross-entropy $\ell_{i,d} = -\log P_{\theta,d}(x_i \mid \mathbf{x}_{<b}, \tilde{\mathbf{x}}_b)$ and an exit gate outputs hazard $h_{i,d} = \sigma(g_\phi(\mathrm{sg}(\mathbf{r}_{i,d})))$, where $\mathrm{sg}(\cdot)$ stops gradient into the backbone readout $\mathbf{r}_{i,d}$. With forced exit $h_{i,D}{=}1$, the stick-breaking exit distribution is $\pi_{i,d} = h_{i,d}\prod_{j<d}(1 - h_{i,j})$. During training, each masked token samples an exit depth $z_i \sim \pi_i$; the backbone minimizes $\sum_i w_i \sum_{d=1}^{z_i} \mathrm{sg}(\tilde{\pi}_{i,d})\,\ell_{i,d}$ with $w_i \propto p_{m,b(i)}^{-1}$ (normalized over masked tokens) and truncated weights $\tilde{\pi}_{i,d}{=}\pi_{i,d}$ ($d{<}z_i$), $\tilde{\pi}_{i,z_i}{=}\prod_{j<z_i}(1{-}h_{i,j})$. The gate minimizes a score-function (REINFORCE) objective using outcome credit:
 \begin{equation}
     r_i = \mathrm{sg}\Big[(\ell_{i,z_i} - \ell_{i,1}) + \beta_{\mathrm{mi}}\log\frac{\pi_{i,z_i}}{\bar{\pi}_{z_i}} + \beta_{\mathrm{marg}}\log\frac{\bar{\pi}_{z_i}}{p_{\mathrm{prior}}(z_i)}\Big],
 \end{equation}
-where $\bar{\pi}$ is the batch-mean depth profile and $p_{\mathrm{prior}}(d) \propto \exp(-c\,d)$.
+where $\bar{\pi}$ is the batch-mean depth profile, $p_{\mathrm{prior}}(d) \propto \exp(-\gamma\,d)$, and default weights are $\beta_{\mathrm{mi}}{=}0.1$, $\beta_{\mathrm{marg}}{=}1.0$, $\gamma{=}0.4$.
 
 \subsection{Stabilized Mid-Layer Recurrent Upcycling}
-In \basemethod{} (Fig.~\ref{fig:arch}a), all $L$ layers loop jointly over both streams at fixed $D{=}4$ with sequence-summed gate credit $\frac{1}{N}\sum_{s} (\sum_{i\in s} r_i)(\sum_{i\in s} \log \pi_{i,z_i})$. \method{} introduces three coordinated stabilizers:
+In \basemethod{} (Fig.~\ref{fig:arch}a), all $L$ layers loop jointly over both streams at fixed $D{=}4$ with sequence-summed gate credit $\frac{1}{N}\sum_{s} (\sum_{i\in s} r_i)(\sum_{i\in s} \log \pi_{i,z_i})$ over $N$ masked tokens. \method{} introduces three coordinated stabilizers:
 \begin{itemize}
     \item \textbf{Staged Block-Centered Gate (\texttt{Staged-Gate})}: We freeze the gate for the first $20\%$ of CPT steps to warm up the recurrent backbone, then unfreeze it with $\mathrm{lr}_{\mathrm{ctrl}}{=}5\times 10^{-4}$ and replace sequence-summed REINFORCE with \emph{per-token block-centered} credit:
     \begin{equation}
         \mathcal{L}_{\mathrm{gate}} = \frac{1}{N}\sum_{i=1}^{N} (r_i - \bar{r}_{b(i)})\,\log \pi_{i,z_i},
     \end{equation}
-    where $\bar{r}_{b(i)}$ is the mean credit across masked tokens in the same $(\text{sequence}, \text{block})$ (falling back to sequence mean for singleton blocks). Because $z_i$ is sampled per token and paired with per-token $\log \pi_{i,z_i}$ (rather than an analytical expectation or sequence sum), block centering acts as a lower-variance local baseline that is mathematically non-equivalent to sequence-level pairing.
+    where $\bar{r}_{b(i)}$ is the mean credit across masked tokens in the same $(\text{sequence}, \text{block})$ (falling back to the sequence mean for singleton blocks). Because $\bar{r}_{b(i)}$ includes token $i$ itself, centering over a block of $m$ masked tokens rescales each token's credit contribution by $(1 - 1/m)$, yielding a per-token objective mathematically non-equivalent to sequence-summed pairing.
     \item \textbf{Batch-Synchronized Randomized Depth (\texttt{RandDepth})}: Each training step samples a shared depth cap $D \sim \mathcal{U}\{2,\dots,6\}$ across DDP ranks, preventing fixed-depth overfitting.
     \item \textbf{Mid-Layer Recurrence (\texttt{MidLoop})}: Prelude layers $[0, p)$ execute once; only core layers $[p, L{-}c)$ loop ($[2, 26)$ on 28-layer 0.6B; $[3, 33)$ on 36-layer 4B). Coda layers $[L{-}c, L)$ execute at each depth strictly for logits/gate readout and never feed back into Core.
 \end{itemize}
@@ -103,7 +103,7 @@ During training, $\mathcal{C}_{\mathrm{pre}}^{(0)}$ remains in the autograd grap
 \subsection{Prefix-Consistent Inference Adaptation}
 At inference, the decoder maintains a sliding active window of $W{=}16$ masked slots beyond the committed causal prefix (trained with block size $B{=}32$). On each inner pass $d \le D$, it computes position-penalized token entropy $\tilde{H}_i = H(p_i) + \lambda\,\Delta_{\mathrm{pos},i}$ (where $\lambda{=}0.05\,\tau$ and $\Delta_{\mathrm{pos},i}$ is the offset from the leftmost unresolved mask). In adaptive exit mode, the inner loop stops early when mean cumulative halt probability over residual masks reaches threshold $q$: $\frac{1}{|\mathcal{R}|}\sum_{i\in\mathcal{R}}(1 - \prod_{j=1}^d(1 - h_{i,j})) \ge q$ (default $q{=}0.5$, $\tau{=}0.4$). Newly committed tokens are refreshed as clean prefix tokens before appending to the cache.
 
-Default \texttt{entropy} decoding commits any masked token with $\tilde{H}_i < \tau$ anywhere in the window. On the exact same \method{} weights, we evaluate two zero-training left-to-right rules:
+Default \texttt{entropy} decoding commits any masked token with $\tilde{H}_i < \tau$ anywhere in the window (falling back to $\arg\min_i \tilde{H}_i$ if none qualifies upon stopping); noncontiguous commitments are buffered inside the active window and appended to the causal prefix cache only once all positions to their left are resolved, while default inner-loop hard reveal injects newly committed token embeddings on subsequent inner passes of the same outer step (\texttt{no\_reveal} skips this injection). On the exact same \method{} weights, we evaluate two zero-training left-to-right rules:
 \begin{itemize}
     \item \textbf{\texttt{prefix\_parallel}}: Commits the longest contiguous prefix starting from the leftmost unresolved token satisfying $\tilde{H}_i < \tau$ (always committing at least the leftmost token upon stopping).
     \item \textbf{\texttt{spec\_left1}}: Runs single-pass ($D{=}1$) self-speculative decoding with draft length $8$: one forward pass verifies drafted tokens left-to-right, accepts up to the first mismatch plus the corrected token, and recycles subsequent predicted tokens as the next draft.
@@ -121,7 +121,7 @@ We upcycle untied backbones (separate input embedding and LM-head projections, d
 \textbf{Datasets and Evaluation Metrics.}
 The 100M-token CPT corpus mixes $50\%$ \texttt{Nemotron-CC-v2.1} HQ~\cite{su2025nemotroncc}, $25\%$ \texttt{StarCoderData}~\cite{li2023starcoder} (Python/C++/Rust/SQL, 6.25M each), and $25\%$ \texttt{Nemotron-CC-Math-v1} (\texttt{4plus}), strictly excluding the evaluation shards (\texttt{Nemotron-CC part\_000000}, \texttt{StarCoderData rust train-00000}). Math SFT uses \texttt{GSM8K} Train~\cite{cobbe2021gsm8k} ($7{,}473$ CoT examples, $\sim 5.6$M tokens/epoch) with no \texttt{MATH} training data.
 
-Language modeling is evaluated on fixed $64 \times 1{,}024$ windows of \texttt{WikiText-103}~\cite{merity2017wikitext} (W), held-out \texttt{Nemotron-CC} (N), and held-out \texttt{StarCoderData} (S) using the \emph{standard causal next-token AR stream} so perplexity is directly comparable to \densear{}. We strictly distinguish two metrics: (1) \textbf{Gate-Weighted AR PPL (cap $D$)}: $\exp(\frac{1}{N}\sum_t \sum_{d=1}^D \pi_{t,d}\,\mathrm{NLL}_{t,d})$, and (2) \textbf{Forced-Depth AR PPL ($d$)}: $\exp(\frac{1}{N}\sum_t \mathrm{NLL}_{t,d})$ evaluated at fixed pass $d$. Gate differentiation $\Delta p_1$ (in percentage points, pp) bins tokens into quartiles by pass-1 predictive entropy $H_1$ (no label leakage) and computes $100(\bar{p}_{1,Q_1} - \bar{p}_{1,Q_4})$. Downstream reasoning uses full \texttt{MATH-500} ($500$, OOD vs. SFT)~\cite{hendrycks2021math,lightman2024verify} and \texttt{GSM8K} Test ($1{,}319$, ID), \texttt{max\_new\_tokens=1024}, $W{=}16$, $q{=}0.5$, $\tau{=}0.4$, \texttt{math-verify}, and the same eager PyTorch SDPA reference engine (A800-80GB).
+Language modeling is evaluated on fixed $64 \times 1{,}024$ windows of \texttt{WikiText-103}~\cite{merity2017wikitext} (W), held-out \texttt{Nemotron-CC} (N), and held-out \texttt{StarCoderData} (S) using the \emph{standard causal next-token AR stream} so perplexity is directly comparable to \densear{}. We strictly distinguish two metrics: (1) \textbf{Gate-Weighted AR PPL (cap $D$)}: exponentiated expected NLL $\exp(\frac{1}{N}\sum_t \sum_{d=1}^D \pi_{t,d}\,\mathrm{NLL}_{t,d})$ (not a marginal mixture PPL), and (2) \textbf{Forced-Depth AR PPL ($d$)}: $\exp(\frac{1}{N}\sum_t \mathrm{NLL}_{t,d})$ evaluated at fixed pass $d$. Gate differentiation $\Delta p_1$ (in percentage points, pp; where $p_1{=}h_1{=}\pi_1$) bins tokens into quartiles by pass-1 predictive entropy $H_1$ (no label leakage) and computes $100(\bar{p}_{1,Q_1} - \bar{p}_{1,Q_4})$. Downstream reasoning uses full \texttt{MATH-500} ($500$, OOD vs. SFT)~\cite{hendrycks2021math,lightman2024verify} and \texttt{GSM8K} Test ($1{,}319$, ID), \texttt{max\_new\_tokens=1024}, $W{=}16$, $q{=}0.5$, $\tau{=}0.4$, \texttt{math-verify}, and the same eager PyTorch SDPA reference engine (A800-80GB).
 
 \section{Experimental Results}
 
@@ -148,8 +148,7 @@ Language modeling is evaluated on fixed $64 \times 1{,}024$ windows of \texttt{W
 \basemethod{}\texttt{-4B} (Full-Layer, $D{=}4$) & 14.05 / 6.94 / 3.08 & $-0.1 / -1.0 / -0.5$ & 442.84 / 154.52 / 88.66 \\
 \textbf{\method{}\texttt{-4B}} (\texttt{[3,33)}, \texttt{SPK}) & \textbf{10.26 / 5.71 / 2.55} & $+37.2 / +38.1 / +28.8$ & \textbf{12.16 / 6.10 / 2.74} \\
 \bottomrule
-\multicolumn{4}{@{}l@{}}{\scriptsize{\emph{Post-SFT retention (Gate-Weighted cap $D{=}4$)}: 0.6B \densear{} $19.11/8.77/3.26$, \method{} $21.29/9.39/3.51$ (forced $d{=}8$: $22.38$),}} \\
-\multicolumn{4}{@{}l@{}}{\scriptsize{\basemethod{} W $26.06$ (forced $d{=}8$: $220.38$; N/S NR); 4B \basemethod{} $17.40/7.78/3.51$ vs. \method{}\texttt{-4B} $10.31/5.80/2.58$.}} \\
+\multicolumn{4}{@{}p{0.96\textwidth}@{}}{\scriptsize{\emph{Post-SFT retention (Gate-Weighted cap $D{=}4$)}: 0.6B \densear{} $19.11/8.77/3.26$, \method{} $21.29/9.39/3.51$ (forced $d{=}8$: $22.38$), \basemethod{} W $26.06$ (forced $d{=}8$: $220.38$; N/S NR); 4B \basemethod{} $17.40/7.78/3.51$ vs. \method{}\texttt{-4B} $10.31/5.80/2.58$.}} \\
 \end{tabular}
 \end{table*}
 
@@ -160,11 +159,50 @@ Language modeling is evaluated on fixed $64 \times 1{,}024$ windows of \texttt{W
     \label{fig:extrap}
 \end{figure*}
 
+\subsection{Progressive Ablation, Forced $2\times$ Extrapolation, and 4B Transfer}
+Table~\ref{tab:ablation} shows the progressive 0.6B ablation and 4B transfer check.
+
+\textbf{Progressive 0.6B gains.}
+Each addition improves gate-weighted AR perplexity (cap $D{=}4$): \texttt{Staged-Gate} restores gate differentiation ($\Delta p_1$: $+6.1 \to +36.7$\,pp on W) and lowers W PPL from $23.46 \to 22.19$; \texttt{RandDepth[2,6]} delivers the largest drop in forced $d{=}8$ divergence ($151.90 \to 65.70$); \texttt{MidLoop} further improves both $D{=}4$ ($20.79$) and $d{=}8$ ($44.35$). Adding \texttt{SharedPrefixKV} (\method{}) yields the largest final step in cap-$D{=}4$ WikiText-103 PPL ($20.79 \to \mathbf{19.51}$), narrowing the gap between \basemethod{} and \densear{} by $66\%\text{--}72\%$ across the three domains. At 25M CPT tokens, \method{} already reaches W PPL $20.24$, surpassing 100M-token \texttt{+MidLoop} ($20.79$). Post-SFT, \method{} retains $21.29/9.39/3.51$ ($+9.1\%$ on W vs. $+11.1\%$ for \basemethod{}, while forced $d{=}8$ stays at $22.38$ vs. $220.38$).
+
+\textbf{Single-factor $2\times$ forced-depth extrapolation.}
+To remove the extrapolation-ratio asymmetry between $D{=}4$ and $D \in [2,6]$, Fig.~\ref{fig:extrap}a evaluates forced fixed-depth AR perplexity up to $d{=}12$ (strict $2\times$ max training cap) for models trained under the identical \texttt{RandDepth[2,6]} schedule. Without shared prefix KV, \texttt{0.6B + MidLoop} diverges from $20.65/9.44/3.53$ ($d{=}1$) and $25.76/11.28/4.04$ ($d{=}4$) to $83.77/28.58/10.00$ ($d{=}12$). Adding training-time shared prefix KV (\method{}) stabilizes forced-depth PPL at $19.45/8.92/3.38$ ($d{=}1$), $20.30/9.10/3.44$ ($d{=}4$), and $\mathbf{21.38/9.28/3.50}$ ($d{=}12$)---a single-factor reduction of $\mathbf{74.5\%/67.5\%/65.0\%}$ at $d{=}12$ (and $22.77/9.68/3.62$ post-SFT).
+
+\textbf{4B short-budget transfer.}
+At 13.63M CPT tokens, \basemethod{}\texttt{-4B} exhibits near-zero gate differentiation ($\Delta p_1 \le 0$\,pp), severe $d{=}8$ divergence ($442.84/154.52/88.66$), and post-SFT degradation ($17.40/7.78/3.51$). \method{}\texttt{-4B} reaches $\mathbf{10.26/5.71/2.55}$ (cap $D{=}4$), restores $\Delta p_1$ to $+37.2/+38.1/+28.8$\,pp, holds forced-depth PPL to a bounded increase without divergence from $10.15/5.67/2.52$ ($d{=}1$) and $11.14/5.93/2.65$ ($d{=}4$) to $12.16/6.10/2.74$ ($d{=}8$) and $12.96/6.24/2.81$ ($d{=}12$; $+27.7\%$ on W), and shows near-zero SFT forgetting ($10.31/5.80/2.58$).
+
+\subsection{4K System Scalability and Cache Alignment Probes}
+Table~\ref{tab:sys4k} benchmarks a fixed $N_{\mathrm{ctx}}{=}4{,}096$ prompt (\texttt{batch=1}, \texttt{max\_new\_tokens=64}, \texttt{entropy}, \texttt{bf16}, 1 warmup + median of 3 synchronized runs, A800-80GB). Peak KV reports exact resident \texttt{PrefixCache} tensor storage (excluding CUDA allocator overhead); decode throughput measures generated tokens divided by post-prefill wall time. At 0.6B ($D{=}4$), \method{} cuts peak KV by $\mathbf{75.1\%}$ vs. \basemethod{} and by $\mathbf{72.0\%}$ vs. the same-architecture unshared \texttt{+MidLoop} control ($1{,}618.8 \to 453.3$\,MiB, matching $1 - 28/100$), while accelerating prefill by $3.94\times$ ($3.72\times$ vs. \texttt{+MidLoop}) and decode by $1.66\times$ ($1.24\times$ vs. \texttt{+MidLoop}; $318.5$\,tok/s at $D{=}2$). At 4B ($D{=}4$), peak KV drops by $\mathbf{75.0\%}$, prefill speeds up by $\mathbf{4.01\times}$, and 4K decode rises $1.71\times$ ($73.2 \to 125.5$\,tok/s; $158.9$\,tok/s at $D{=}2$).
+
+\textbf{Cache alignment probes.}
+On a 200-problem GSM8K probe (\texttt{0.6B CPT}, \texttt{checkpoint-1526}, \texttt{entropy}, $D{=}4$), toggling cache sharing away from its training setting severely degrades accuracy: \method{} drops from $47/200$ ($23.5\%$) with matched shared KV to $\mathbf{0/200}$ ($0.0\%$) when forced unshared, and unshared \texttt{+RandDepth} drops from $35/200$ ($17.5\%$) to $\mathbf{3/200}$ ($1.5\%$) when forced shared at inference.
+
+\begin{table}[t]
+\centering
+\caption{Fixed-Prompt 4K System Benchmark ($N_{\mathrm{ctx}}{=}4{,}096$, $D{=}4$, \texttt{batch=1}, 64 New Tokens, \texttt{bf16}, A800-80GB).}
+\label{tab:sys4k}
+\setlength{\tabcolsep}{3.0pt}
+\renewcommand{\arraystretch}{1.06}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Scale} & \textbf{Model ($D{=}4$)} & \textbf{Prefill (ms)} & \textbf{KV (MiB)} & \textbf{Decode (t/s)} \\
+\midrule
+0.6B & \basemethod{} & 410.6 & 1,817.8 & 164.9 \\
+0.6B & $+$ \texttt{MidLoop} (unsh.) & 388.2 & 1,618.8 & 219.9 \\
+0.6B & \textbf{\method{}} & \textbf{104.3} & \textbf{453.3} & \textbf{273.6} \\
+\midrule
+4B & \basemethod{}\texttt{-4B} & 1,269.5 & 2,338.9 & 73.2 \\
+4B & \textbf{\method{}\texttt{-4B}} & \textbf{316.7} & \textbf{584.7} & \textbf{125.5} \\
+\bottomrule
+\multicolumn{5}{@{}p{0.96\columnwidth}@{}}{\scriptsize{\emph{Note}: At $D{=}2$, 4K decode reaches $318.5$\,t/s (0.6B \method{}) and $158.9$\,t/s (4B).}} \\
+\end{tabular}
+\end{table}
+
 \begin{table*}[t]
 \centering
 \caption{Downstream Reasoning on Full MATH-500 ($500$) and GSM8K ($1{,}319$) in the Same Eager PyTorch SDPA Engine. Decoder Contrasts Fix Checkpoint and Depth Cap $D$ (Realized $E[d]$ May Differ); Model Contrasts Fix Decoder and Cap $D$ (Not Weights/FLOPs). NR = Not Recorded in Frozen Summary.}
 \label{tab:downstream}
-\setlength{\tabcolsep}{3.6pt}
+\setlength{\tabcolsep}{3.4pt}
 \renewcommand{\arraystretch}{1.05}
 \begin{tabular}{@{}llcccccc@{}}
 \toprule
@@ -188,59 +226,18 @@ Language modeling is evaluated on fixed $64 \times 1{,}024$ windows of \texttt{W
 \method{}\texttt{-4B} & $D{=}1$ / \texttt{prefix\_par} & 40.80 (204) & 79.53 (1,049) & 63.4 / 48.1 & 30.1 / 29.8 & 245.7 / 163.7 & 1.00 / 1.00 \\
 \textbf{\method{}\texttt{-4B}} & \textbf{$D{=}1$ / \texttt{spec\_left1}} & \textbf{44.80 (224)} & \textbf{81.12 (1,070)} & 35.6 / 38.2 & 29.9 / 29.7 & 246.2 / 163.5 & 1.00 / 1.00 \\
 \bottomrule
-\multicolumn{8}{@{}l@{}}{\scriptsize{\emph{Key contrasts ($\Delta$\,pp M / G; unadjusted exact two-sided McNemar $p$ M / G)}: 0.6B \method{} \texttt{prefix\_par} vs. \texttt{entropy} at $D{=}2$: $+5.20 / +8.79$\,pp; at $D{=}1$: $+1.60 / +8.19$\,pp;}} \\
-\multicolumn{8}{@{}l@{}}{\scriptsize{0.6B \texttt{spec\_left1} vs. \texttt{entropy} at $D{=}1$: $+4.80 / +11.98$\,pp. 4B \texttt{entropy} \method{} vs. \basemethod{} at $D{=}2$: $+6.60 / +7.58$\,pp ($p{=}1.33\text{e-}3 / 5.35\text{e-}7$);}} \\
-\multicolumn{8}{@{}l@{}}{\scriptsize{at $D{=}4$: $+2.40 / +0.00$\,pp ($p{=}0.294 / 1.000$); 4B \method{} \texttt{prefix\_par} vs. \texttt{entropy} at $D{=}2$: $+7.00 / +7.88$\,pp ($p{=}5.62\text{e-}4 / 9.76\text{e-}10$).}} \\
+\multicolumn{8}{@{}p{0.97\textwidth}@{}}{\scriptsize{\emph{Key contrasts ($\Delta$\,pp M / G; unadjusted exact two-sided McNemar $p$ M / G)}: 0.6B \method{} \texttt{prefix\_par} vs. \texttt{entropy} at $D{=}2$: $+5.20 / +8.79$\,pp; at $D{=}1$: $+1.60 / +8.19$\,pp; 0.6B \texttt{spec\_left1} vs. \texttt{entropy} at $D{=}1$: $+4.80 / +11.98$\,pp. 4B \texttt{entropy} \method{} vs. \basemethod{} at $D{=}2$: $+6.60 / +7.58$\,pp ($p{=}1.33\text{e-}3 / 5.35\text{e-}7$); at $D{=}4$: $+2.40 / +0.00$\,pp ($p{=}0.294 / 1.000$); 4B \method{} \texttt{prefix\_par} vs. \texttt{entropy} at $D{=}2$: $+7.00 / +7.88$\,pp ($p{=}5.62\text{e-}4 / 9.76\text{e-}10$).}} \\
 \end{tabular}
 \end{table*}
-
-\subsection{Progressive Ablation, Forced $2\times$ Extrapolation, and 4B Transfer}
-Table~\ref{tab:ablation} shows the progressive 0.6B ablation and 4B transfer check.
-
-\textbf{Progressive 0.6B gains.}
-Each addition improves gate-weighted AR perplexity (cap $D{=}4$): \texttt{Staged-Gate} restores gate differentiation ($\Delta p_1$: $+6.1 \to +36.7$\,pp on W) and lowers W PPL from $23.46 \to 22.19$; \texttt{RandDepth[2,6]} delivers the largest drop in forced $d{=}8$ divergence ($151.90 \to 65.70$); \texttt{MidLoop} further improves both $D{=}4$ ($20.79$) and $d{=}8$ ($44.35$). Adding \texttt{SharedPrefixKV} (\method{}) yields the largest final step in cap-$D{=}4$ WikiText-103 PPL ($20.79 \to \mathbf{19.51}$), narrowing the gap between \basemethod{} and \densear{} by $66\%\text{--}72\%$ across the three domains. At 25M CPT tokens, \method{} already reaches W PPL $20.24$, surpassing 100M-token \texttt{+MidLoop} ($20.79$). Post-SFT, \method{} retains $21.29/9.39/3.51$ ($+9.1\%$ on W vs. $+11.1\%$ for \basemethod{}, while forced $d{=}8$ stays at $22.38$ vs. $220.38$).
-
-\textbf{Single-factor $2\times$ forced-depth extrapolation.}
-To remove the extrapolation-ratio asymmetry between $D{=}4$ and $D \in [2,6]$, Fig.~\ref{fig:extrap}a evaluates forced fixed-depth AR perplexity up to $d{=}12$ (strict $2\times$ max training cap) for models trained under the identical \texttt{RandDepth[2,6]} schedule. Without shared prefix KV, \texttt{0.6B + MidLoop} diverges from $20.65/9.44/3.53$ ($d{=}1$) and $25.76/11.28/4.04$ ($d{=}4$) to $83.77/28.58/10.00$ ($d{=}12$). Adding training-time shared prefix KV (\method{}) stabilizes forced-depth PPL at $19.45/8.92/3.38$ ($d{=}1$), $20.30/9.10/3.44$ ($d{=}4$), and $\mathbf{21.38/9.28/3.50}$ ($d{=}12$)---a single-factor reduction of $\mathbf{74.5\%/67.5\%/65.0\%}$ at $d{=}12$ (and $22.77/9.68/3.62$ post-SFT).
-
-\textbf{4B short-budget transfer.}
-At 13.63M CPT tokens, \basemethod{}\texttt{-4B} exhibits near-zero gate differentiation ($\Delta p_1 \le 0$\,pp), severe $d{=}8$ divergence ($442.84/154.52/88.66$), and post-SFT degradation ($17.40/7.78/3.51$). \method{}\texttt{-4B} reaches $\mathbf{10.26/5.71/2.55}$ (cap $D{=}4$), restores $\Delta p_1$ to $+37.2/+38.1/+28.8$\,pp, holds forced-depth PPL to a bounded increase without divergence from $10.15/5.67/2.52$ ($d{=}1$) and $11.14/5.93/2.65$ ($d{=}4$) to $12.16/6.10/2.74$ ($d{=}8$) and $12.96/6.24/2.81$ ($d{=}12$; $+27.7\%$ on W), and shows near-zero SFT forgetting ($10.31/5.80/2.58$).
-
-\subsection{4K System Scalability and Cache Alignment Probes}
-Table~\ref{tab:sys4k} benchmarks a fixed $N_{\mathrm{ctx}}{=}4{,}096$ prompt (\texttt{batch=1}, \texttt{max\_new\_tokens=64}, \texttt{entropy}, \texttt{bf16}, 1 warmup + median of 3 synchronized runs, A800-80GB). Peak KV reports exact resident \texttt{PrefixCache} tensor storage (excluding CUDA allocator overhead); decode throughput measures generated tokens divided by post-prefill wall time. At 0.6B ($D{=}4$), \method{} cuts peak KV by $\mathbf{75.1\%}$ vs. \basemethod{} and by $\mathbf{72.0\%}$ vs. the same-architecture unshared \texttt{+MidLoop} control ($1{,}618.8 \to 453.3$\,MiB, matching $1 - 28/100$), while accelerating prefill by $3.94\times$ ($3.72\times$ vs. \texttt{+MidLoop}) and decode by $1.66\times$ ($1.24\times$ vs. \texttt{+MidLoop}; $318.5$\,tok/s at $D{=}2$). At 4B ($D{=}4$), peak KV drops by $\mathbf{75.0\%}$, prefill speeds up by $\mathbf{4.01\times}$, and 4K decode rises $1.71\times$ ($73.2 \to 125.5$\,tok/s; $158.9$\,tok/s at $D{=}2$).
-
-\textbf{Cache alignment probes.}
-On a 200-problem GSM8K probe (\texttt{0.6B SFT}, \texttt{entropy}, $D{=}4$), toggling cache sharing away from its training setting severely degrades accuracy: \method{} drops from $47/200$ ($23.5\%$) with matched shared KV to $\mathbf{0/200}$ ($0.0\%$) when forced unshared, and unshared \texttt{+RandDepth} drops from $35/200$ ($17.5\%$) to $\mathbf{3/200}$ ($1.5\%$) when forced shared at inference.
-
-\begin{table}[t]
-\centering
-\caption{Fixed-Prompt 4K System Benchmark ($N_{\mathrm{ctx}}{=}4{,}096$, $D{=}4$, \texttt{batch=1}, 64 New Tokens, \texttt{bf16}, A800-80GB).}
-\label{tab:sys4k}
-\setlength{\tabcolsep}{3.2pt}
-\renewcommand{\arraystretch}{1.06}
-\begin{tabular}{@{}llccc@{}}
-\toprule
-\textbf{Scale} & \textbf{Model ($D{=}4$)} & \textbf{Prefill (ms)} & \textbf{KV (MiB)} & \textbf{Decode (t/s)} \\
-\midrule
-0.6B & \basemethod{} & 410.6 & 1,817.8 & 164.9 \\
-0.6B & $+$ \texttt{MidLoop} (unshared) & 388.2 & 1,618.8 & 219.9 \\
-0.6B & \textbf{\method{}} & \textbf{104.3} & \textbf{453.3} & \textbf{273.6} \\
-\midrule
-4B & \basemethod{}\texttt{-4B} & 1,269.5 & 2,338.9 & 73.2 \\
-4B & \textbf{\method{}\texttt{-4B}} & \textbf{316.7} & \textbf{584.7} & \textbf{125.5} \\
-\bottomrule
-\multicolumn{5}{@{}l@{}}{\scriptsize{\emph{Note}: At $D{=}2$, 4K decode reaches $318.5$\,t/s (0.6B \method{}) and $158.9$\,t/s (4B).}} \\
-\end{tabular}
-\end{table}
 
 \subsection{Decoding Diagnosis and Downstream Math Reasoning}
 Auditing 0.6B \method{} (SFT) MATH-500 trajectories with a causal scorer reveals that \texttt{entropy} decoding produces $2.97\times$ higher token rate of $\mathrm{NLL}{>}3$ and $3.79\times$ higher rate of $\mathrm{NLL}{>}5$ than left-to-right decoding; at distant jump offsets ($k{=}4\text{--}7$), post-hoc NLL rises $6.2\times$ ($0.028 \to 0.174$). Disabling inner-loop hard reveal (\texttt{no\_reveal}) shifts MATH-500 \texttt{entropy} $D{=}2$ by only $+1$ item ($10.60\% \to 10.80\%$), motivating left-to-right outer-loop commitment.
 
 Table~\ref{tab:downstream} reports variable-length downstream completions (which include prefill and full generation and are not directly comparable to fixed 4K short-decode rates in Table~\ref{tab:sys4k}):
 \begin{itemize}
-    \item \textbf{0.6B decoding gains and speed tradeoff}: At fixed \method{} weights and $D{=}2$, \texttt{prefix\_parallel} improves MATH-500 by $+5.20$\,pp ($15.80\%$) and GSM8K by $+8.79$\,pp ($40.18\%$). On MATH-500 it runs at $68.8$\,tok/s ($1.55\times$ faster than \densear{} at $44.3$\,tok/s, though $5.20$\,pp lower in accuracy), whereas on GSM8K it runs at $28.5$\,tok/s ($0.67\times$ slower than \densear{} at $42.8$\,tok/s)---demonstrating that prefill savings do not guarantee faster generation across all tasks. At $D{=}1$, \texttt{spec\_left1} reaches $17.60\% / 46.70\%$ ($2.35$\,pp shy of \densear{} on GSM8K).
+    \item \textbf{0.6B decoding gains and speed tradeoff}: At fixed \method{} weights and $D{=}2$, \texttt{prefix\_parallel} improves MATH-500 by $+5.20$\,pp ($15.80\%$) and GSM8K by $+8.79$\,pp ($40.18\%$). On MATH-500 it runs at $68.8$\,tok/s ($1.55\times$ faster than \densear{} at $44.3$\,tok/s, though $5.20$\,pp lower in accuracy), whereas on GSM8K it runs at $28.5$\,tok/s ($0.67\times$ as fast as \densear{} at $42.8$\,tok/s, i.e., $33.4\%$ lower throughput)---demonstrating that prefill savings do not guarantee faster generation across all tasks. At $D{=}1$, \texttt{spec\_left1} reaches $17.60\% / 46.70\%$ ($2.35$\,pp shy of \densear{} on GSM8K).
     \item \textbf{4B model and decoder contrasts}: At $D{=}2$ under \texttt{entropy}, \method{}\texttt{-4B} exceeds \basemethod{}\texttt{-4B} by $+6.60$\,pp on MATH-500 ($p{=}1.33\times 10^{-3}$) and $+7.58$\,pp on GSM8K ($p{=}5.35\times 10^{-7}$), with $1.94\times$ faster prefill and $42\%\text{--}51\%$ lower KV. Switching \method{}\texttt{-4B} ($D{=}2$) to \texttt{prefix\_parallel} adds another $+7.00 / +7.88$\,pp ($35.40\% / 75.13\%$, $p{=}5.62\times 10^{-4} / 9.76\times 10^{-10}$).
-    \item \textbf{Honest depth-vs-accuracy boundary}: Depth robustness does not imply a reasoning gain from extra passes. At $D{=}4$ \texttt{entropy}, \basemethod{}\texttt{-4B} shows nearly unchanged accuracy vs. $D{=}2$ (MATH unchanged at $109/500$; GSM8K differs by one item, $787 \to 786$) while paying $1.93\times$ prefill and $2\times$ KV ($850.5$\,MiB); \method{}\texttt{-4B} activates deeper passes ($E[d]{=}2.31$) at $186.0$\,MiB KV and $30.1$\,ms prefill, but ties \basemethod{}\texttt{-4B} on GSM8K ($59.59\%$, $p{=}1.000$) and runs slower ($23.5/16.4$ vs. $27.6/22.8$\,tok/s). Likewise, under \texttt{prefix\_parallel} at 4B, $D{=}1$ ($40.80\% / 79.53\%$, $63.4/48.1$\,tok/s) outperforms $D{=}2$ ($35.40\% / 75.13\%$), and $D{=}1$ involves no cross-depth KV reuse.
+    \item \textbf{Honest depth-vs-accuracy boundary}: Depth robustness does not imply a reasoning gain from extra passes. At $D{=}4$ \texttt{entropy}, \basemethod{}\texttt{-4B} shows nearly unchanged accuracy vs. $D{=}2$ (MATH unchanged at $109/500$; GSM8K net correct count differs by one, $787$ vs. $786$) while paying $1.93\times$ prefill and $2\times$ KV ($850.5$\,MiB); \method{}\texttt{-4B} activates deeper passes ($E[d]{=}2.31$) at $186.0$\,MiB KV and $30.1$\,ms prefill, but ties \basemethod{}\texttt{-4B} on GSM8K ($59.59\%$, $p{=}1.000$) and runs slower ($23.5/16.4$ vs. $27.6/22.8$\,tok/s). Likewise, under \texttt{prefix\_parallel} at 4B, $D{=}1$ ($40.80\% / 79.53\%$, $63.4/48.1$\,tok/s) outperforms $D{=}2$ ($35.40\% / 75.13\%$), and $D{=}1$ involves no cross-depth KV reuse.
 \end{itemize}
 
 \section{Limitations and Conclusion}
