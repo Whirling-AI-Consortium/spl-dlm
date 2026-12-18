@@ -23,9 +23,9 @@ def main():
     })
 
     fig, (ax1, ax2) = plt.subplots(
-        1, 2, figsize=(7.16, 2.95), gridspec_kw={"width_ratios": [1.18, 1.0]}
+        1, 2, figsize=(7.16, 3.05), gridspec_kw={"width_ratios": [1.18, 1.0]}
     )
-    fig.subplots_adjust(left=0.075, right=0.985, top=0.77, bottom=0.17, wspace=0.28)
+    fig.subplots_adjust(left=0.075, right=0.985, top=0.74, bottom=0.17, wspace=0.28)
 
     # =========================================================
     # Panel (a): Forced Fixed-Depth AR PPL (d=1..12, WikiText-103)
@@ -73,7 +73,7 @@ def main():
         ha="left", va="center", fontsize=7.0, fontweight="bold", color="#0f766e",
     )
 
-    ax1.set_title("(a) Forced-Depth AR PPL (WikiText-103)", fontweight="bold", pad=24)
+    ax1.set_title("(a) Forced-Depth AR PPL (WikiText-103)", fontweight="bold", pad=32)
     ax1.set_xlabel("Forced Recurrent Depth $d$")
     ax1.set_ylabel("Forced-Depth AR PPL (↓)")
     ax1.set_xticks(depths)
@@ -125,7 +125,7 @@ def main():
             ha="center", va="bottom", fontsize=6.6, fontweight="bold", color=col,
         )
 
-    ax2.set_title("(b) 4K Efficiency vs. Base-LDLM (D=4)", fontweight="bold", pad=24)
+    ax2.set_title("(b) 4K Efficiency vs. Base-LDLM (D=4)", fontweight="bold", pad=32)
     ax2.set_ylabel("% of Corresponding Base (↓)")
     ax2.set_xticks(x)
     ax2.set_xticklabels(categories)
